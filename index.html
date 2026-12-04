@@ -348,7 +348,17 @@ summary{cursor:pointer;font-weight:500;min-height:32px}
 {
 // Serwery pomagające telefonom znaleźć laptopa prowadzącego. Jeśli w Twojej sieci
 // część telefonów nie może się połączyć, można tu dopisać serwer TURN.
-const ICE=[{urls:'stun:stun.l.google.com:19302'},{urls:'stun:stun1.l.google.com:19302'}];
+const ICE=[{urls:'stun:stun.l.google.com:19302'},{urls:'stun:stun.cloudflare.com:3478'}];
+// Serwer pośredniczący (TURN) dla sieci, które blokują bezpośrednie połączenia.
+// Wklej tu adres do pobierania danych logowania z metered.ca (Open Relay), np.
+// 'https://twoja-nazwa.metered.live/api/v1/turn/credentials?apiKey=TWOJ_KLUCZ'
+const TURN_URL='';
+let ICE_NOW=null,iceP=null;
+function getIce(){return iceP||(iceP=(async()=>{
+  if(!TURN_URL)return ICE;
+  try{const ctl=new AbortController();const t=setTimeout(()=>ctl.abort(),6000);const r=await fetch(TURN_URL,{signal:ctl.signal});clearTimeout(t);const x=await r.json();if(Array.isArray(x)&&x.length)return[...ICE,...x]}catch(_){}
+  return ICE})().then(x=>ICE_NOW=x))}
+getIce();
 const PREFIX='quiznazywo-pl-';
 const ALPH='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const COL=['A','B','C','D','E','F'];
@@ -748,8 +758,9 @@ $('#openLobby').addEventListener('click',async()=>{
 });
 
 function hostPeer(tries){
+  if(!ICE_NOW){getIce().then(()=>hostPeer(tries));return}
   const code=rid(5);
-  const peer=new Peer(PREFIX+code,{config:{iceServers:ICE},debug:0});
+  const peer=new Peer(PREFIX+code,{config:{iceServers:ICE_NOW},debug:0});
   let opened=false;
   peer.on('open',()=>{if(!H)return peer.destroy();opened=true;H.peer=peer;H.code=code;$('#openLobby').disabled=false;$('#setupMsg').textContent='';$('#setupMsg').style.color='';renderLobby();show('lobby')});
   peer.on('error',e=>{
@@ -769,7 +780,7 @@ function hostPeer(tries){
 function send(c,m){try{if(c&&c.open)c.send(m)}catch(e){}}
 function online(){let n=0;for(const p of H.players.values())if(p.conn&&p.conn.open)n++;return n}
 const cur=()=>H.qs[H.qi];
-function dropConn(conn){if(!H)return;const p=H.players.get(conn.pid);if(p&&p.conn===conn){p.conn=null;renderPlayers();if(H.phase==='q'&&GRADED(cur())&&H.answers.size&&H.answers.size>=online())setTimeout(reveal,700)}}
+function dropConn(conn){if(!H)return;const p=H.players.get(conn.pid);if(p&&p.conn===conn){p.conn=null;renderPlayers()}}
 
 function hostMsg(conn,d){
   if(!d||typeof d!=='object')return;
@@ -858,7 +869,7 @@ function startItem(i){
   show('hq');
 }
 function tick(){if(!H||H.phase!=='q')return;const q=cur();if(!q.time)return;const left=Math.max(0,H.qEnd-performance.now());$('#hqSec').textContent=Math.ceil(left/1000);$('#hqBar').style.transform=`scaleX(${left/(q.time*1000)})`;if(left<=0)reveal()}
-function updateCount(){const n=H.answers.size,t=Math.max(online(),n);$('#hqCount').textContent=`Odpowiedzi: ${n} z ${t}`}
+function updateCount(){const n=H.answers.size,t=Math.max(online(),n);$('#hqCount').textContent=`Odpowiedzi: ${n} z ${t}`+(t&&n>=t?' · wszyscy odpowiedzieli':'')}
 function wallItems(){const m=new Map();for(const a of H.answers.values()){const k=norm(a.val);if(!k||H.hidden.has(k))continue;const t=m.get(k)||{k,v:a.val,n:0};t.n++;m.set(k,t)}return[...m.values()].sort((a,b)=>b.n-a.n)}
 function renderWall(){const it=wallItems(),b=$('#hqBody');if(!it.length){b.replaceChildren(el('p',null,H.answers.size?'Wszystkie odpowiedzi ukryte.':'Odpowiedzi pojawią się tutaj.'));return}b.replaceChildren(...wallEls(it,k=>{H.hidden.add(k);renderWall();if(H.phase==='reveal')sendWall()}))}
 function sendWall(){H.wallMsg={t:'wall',i:H.qi,text:cur().text,items:wallItems().slice(0,80).map(x=>({v:x.v,n:x.n}))};for(const p of H.players.values())send(p.conn,H.wallMsg)}
@@ -872,7 +883,6 @@ function receiveAnswer(p,d){
   const pts=ok?Math.round(1000*(1-Math.min(ms/(q.time*1000),1)/2)):0;
   H.answers.set(p.pid,{val,ok,pts});
   send(p.conn,{t:'sent'});updateCount();
-  if(H.answers.size>=online())setTimeout(reveal,700);
 }
 function rank(){const arr=[...H.players.values()].sort((a,b)=>b.score-a.score);arr.forEach(p=>{p.rank=1+arr.filter(x=>x.score>p.score).length});return arr}
 function reveal(){
@@ -950,7 +960,7 @@ function playerInit(code){
 $('#nickForm').addEventListener('submit',e=>{
   e.preventDefault();const n=$('#nick').value.replace(/\s+/g,' ').trim();
   if(!n){$('#pjoinMsg').textContent='Wpisz swoją nazwę.';return}
-  P.nick=n.slice(0,20);store.set('kq-nick',P.nick);P.ended=false;P.tries=0;
+  P.nick=n.slice(0,20);store.set('kq-nick',P.nick);P.ended=false;P.tries=0;P.sig=false;
   $('#nickBtn').disabled=true;$('#pjoinMsg').textContent='';$('#nick').blur();
   wake();connect();
 });
@@ -959,8 +969,9 @@ function connect(){
   if(typeof Peer!=='function'){failJoin('Nie wczytała się biblioteka do połączeń. Sprawdź internet i odśwież stronę.');return}
   if(!P.joined)toast('Łączę…');
   if(!P.peer||P.peer.destroyed){
-    const peer=new Peer({config:{iceServers:ICE},debug:0});P.peer=peer;
-    peer.on('open',()=>{if(P.peer===peer)dial()});
+    if(!ICE_NOW){getIce().then(connect);return}
+    const peer=new Peer({config:{iceServers:ICE_NOW},debug:0});P.peer=peer;
+    peer.on('open',()=>{if(P.peer===peer){P.sig=true;dial()}});
     peer.on('error',e=>{
       if(P.peer!==peer)return;
       if(e.type==='peer-unavailable'&&!P.joined){failJoin(`Nie ma gry o kodzie ${P.code}. Sprawdź kod na ekranie.`);return}
@@ -976,7 +987,7 @@ function dial(){
   const c=P.peer.connect(PREFIX+P.code,{reliable:true,serialization:'json'});
   if(!c){retry();return}
   P.conn=c;
-  const to=setTimeout(()=>{if(P.conn===c&&!c.open){P.conn=null;try{c.close()}catch(_){}retry()}},12000);
+  const to=setTimeout(()=>{if(P.conn===c&&!c.open){P.conn=null;try{c.close()}catch(_){}retry()}},P.joined?12000:8000);
   c.on('open',()=>{clearTimeout(to);P.tries=0;c.send({t:'hello',pid:P.pid,nick:P.nick})});
   c.on('data',d=>{if(P.conn===c)playerMsg(d)});
   c.on('close',()=>{clearTimeout(to);if(P.conn===c){P.conn=null;if(!P.ended)retry()}});
@@ -986,8 +997,9 @@ function retry(){
   clearTimeout(P.rt);if(P.ended)return;
   if(P.conn&&!P.conn.open){const c=P.conn;P.conn=null;try{c.close()}catch(_){}}
   P.tries=(P.tries||0)+1;
-  if(P.tries>8){toast('');if(P.joined)showWait('Brak połączenia z grą','Sprawdź internet albo zapytaj prowadzącego, czy gra nadal trwa.',true);else failJoin('Nie udało się połączyć z grą. Sprawdź internet i spróbuj jeszcze raz.');return}
-  if(P.joined)toast('Brak połączenia, łączę ponownie…');
+  const why=P.sig?'Nie udało się połączyć z komputerem prowadzącego – sieć, w której jesteś, prawdopodobnie to blokuje. Przełącz się z Wi-Fi na dane komórkowe (albo odwrotnie) i spróbuj jeszcze raz.':'Twoja sieć blokuje połączenie z serwerem gry. Wyłącz Wi-Fi, włącz dane komórkowe i spróbuj jeszcze raz.';
+  if(P.tries>(P.joined?8:2)){toast('');if(P.joined)showWait('Brak połączenia z grą',why,true);else failJoin(why);return}
+  toast(P.joined?'Brak połączenia, łączę ponownie…':'Łączenie trwa dłużej niż zwykle…');
   P.rt=setTimeout(connect,Math.min(800*P.tries,4000));
 }
 function failJoin(m){clearTimeout(P.rt);toast('');P.joined=false;$('#nickBtn').disabled=false;$('#pjoinMsg').textContent=m;try{P.peer&&P.peer.destroy()}catch(_){}P.peer=null;P.conn=null;show('pjoin')}
