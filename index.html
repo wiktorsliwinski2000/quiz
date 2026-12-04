@@ -342,24 +342,12 @@ summary{cursor:pointer;font-weight:500;min-height:32px}
 
 <div id="pstat" role="status" hidden></div>
 
-<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.15.1/dist/mqtt.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
 <script>
 {
-// Serwery pomagające telefonom znaleźć laptopa prowadzącego. Jeśli w Twojej sieci
-// część telefonów nie może się połączyć, można tu dopisać serwer TURN.
-const ICE=[{urls:'stun:stun.l.google.com:19302'},{urls:'stun:stun.cloudflare.com:3478'}];
-// Serwer pośredniczący (TURN) dla sieci, które blokują bezpośrednie połączenia.
-// Wklej tu adres do pobierania danych logowania z metered.ca (Open Relay), np.
-// 'https://twoja-nazwa.metered.live/api/v1/turn/credentials?apiKey=TWOJ_KLUCZ'
-const TURN_URL='';
-let ICE_NOW=null,iceP=null;
-function getIce(){return iceP||(iceP=(async()=>{
-  if(!TURN_URL)return ICE;
-  try{const ctl=new AbortController();const t=setTimeout(()=>ctl.abort(),6000);const r=await fetch(TURN_URL,{signal:ctl.signal});clearTimeout(t);const x=await r.json();if(Array.isArray(x)&&x.length)return[...ICE,...x]}catch(_){}
-  return ICE})().then(x=>ICE_NOW=x))}
-getIce();
-const PREFIX='quiznazywo-pl-';
+
+const PREFIX='g';
 const ALPH='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const COL=['A','B','C','D','E','F'];
 const SAMPLE_TITLE='Farmakoterapia w ratownictwie – rozgrzewka';
@@ -437,6 +425,64 @@ const GRADED=q=>q.kind==='choice'||q.kind==='text';
 const norm=s=>String(s).toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g,'').replace(/ł/g,'l').replace(/[^a-z0-9]+/g,' ').trim();
 function hue(k){let h=0;for(const ch of k)h=(h*31+ch.charCodeAt(0))>>>0;return COL[h%6]}
 function wallEls(items,click){return items.map(x=>{const k=x.k||norm(x.v);const c=el(click?'button':'span',null,x.v);const col=hue(k);c.style.background=`var(--${col})`;if(col==='C')c.style.color='#231a00';c.style.fontSize=(1+Math.min(x.n-1,6)*.18)+'em';if(x.n>1)c.append(el('small',null,' ×'+x.n));if(click){c.type='button';c.title='Kliknij, aby ukryć tę odpowiedź';c.addEventListener('click',()=>click(k))}return c})}
+
+// ---------- połączenie: wiadomości przez publiczne serwery MQTT (działa w każdej sieci, bez kont) ----------
+// Każde urządzenie łączy się naraz z kilkoma serwerami; wystarczy, że jeden działa u obu stron.
+const BROKERS=['wss://broker.emqx.io:8084/mqtt','wss://broker.hivemq.com:8884/mqtt','wss://mqtt.eclipseprojects.io:443/mqtt'];
+const ROOT='quiznazywo-pl/v2/';
+class Em{constructor(){this.h={}}on(e,f){(this.h[e]=this.h[e]||[]).push(f);return this}emit(e,...a){(this.h[e]||[]).slice().forEach(f=>{try{f(...a)}catch(err){console.error(err)}})}}
+class RConn extends Em{
+  constructor(p,remote,cid){super();this.p=p;this.remote=remote;this.cid=cid;this.open=false;this.dead=false;this.last=Date.now()}
+  _opened(){if(this.open||this.dead)return;this.open=true;clearInterval(this.synT);clearTimeout(this.unavT);this.last=Date.now();
+    this.hb=setInterval(()=>{if(!this.open)return;if(Date.now()-this.last>16000){this._closed();return}this.p._pub(this.remote,{k:'ping',cid:this.cid})},4000);
+    this.emit('open')}
+  send(d){if(this.open)this.p._pub(this.remote,{k:'d',cid:this.cid,d})}
+  close(){if(this.dead)return;if(this.open)this.p._pub(this.remote,{k:'fin',cid:this.cid});this._closed()}
+  _closed(){if(this.dead)return;const was=this.open;this.dead=true;this.open=false;clearInterval(this.hb);clearInterval(this.synT);clearTimeout(this.unavT);this.p.conns.delete(this.cid);if(was)this.emit('close')}
+}
+class Relay extends Em{
+  constructor(id){
+    super();if(typeof id!=='string')id=null;
+    this.id=id||('p'+rid(12).toLowerCase());this.open=false;this.destroyed=false;this.disconnected=false;
+    this.conns=new Map();this.seen=new Set();this.seenQ=[];this.clients=[];
+    const M=window.mqtt,cf=M&&(M.connect||(M.default&&M.default.connect));
+    if(!cf){setTimeout(()=>this.emit('error',{type:'browser-incompatible'}),0);return}
+    const topic=ROOT+this.id;
+    this.failT=setTimeout(()=>{if(!this.open&&!this.destroyed)this.emit('error',{type:'network'})},14000);
+    for(const url of BROKERS){
+      let c;try{c=cf(url,{clientId:'qz'+rid(14).toLowerCase(),clean:true,connectTimeout:10000,reconnectPeriod:3000,keepalive:30,protocolVersion:4})}catch(_){continue}
+      c.ready=false;this.clients.push(c);
+      c.on('connect',()=>{c.subscribe(topic,{qos:0},err=>{if(err||this.destroyed)return;c.ready=true;if(!this.open){this.open=true;clearTimeout(this.failT);this.emit('open',this.id)}})});
+      c.on('close',()=>{c.ready=false});c.on('offline',()=>{c.ready=false});c.on('error',()=>{});
+      c.on('message',(t,pl)=>{let m;try{m=JSON.parse(typeof pl==='string'?pl:new TextDecoder().decode(pl))}catch(_){return}this._in(m)});
+    }
+  }
+  _pub(to,m){m.mid=rid(12);m.from=this.id;const s=JSON.stringify(m);let ok=false;for(const c of this.clients)if(c.ready){try{c.publish(ROOT+to,s,{qos:0});ok=true}catch(_){}}return ok}
+  _in(m){
+    if(!m||typeof m!=='object'||typeof m.mid!=='string'||typeof m.from!=='string'||this.destroyed)return;
+    if(this.seen.has(m.mid))return;this.seen.add(m.mid);this.seenQ.push(m.mid);if(this.seenQ.length>4000)this.seen.delete(this.seenQ.shift());
+    const c=this.conns.get(m.cid);
+    if(m.k==='syn'){
+      if(!c){const n=new RConn(this,m.from,m.cid);this.conns.set(m.cid,n);n._opened();this.emit('connection',n)}
+      this._pub(m.from,{k:'ack',cid:m.cid});return;
+    }
+    if(!c){if(m.k!=='fin')this._pub(m.from,{k:'fin',cid:m.cid});return}
+    c.last=Date.now();
+    if(m.k==='ack')c._opened();
+    else if(m.k==='d'){if(c.open)c.emit('data',m.d)}
+    else if(m.k==='fin')c._closed();
+  }
+  connect(id){
+    const cid=rid(12),c=new RConn(this,id,cid);this.conns.set(cid,c);
+    const syn=()=>{if(!c.open&&!c.dead)this._pub(id,{k:'syn',cid})};
+    syn();c.synT=setInterval(syn,1200);
+    c.unavT=setTimeout(()=>{if(!c.open&&!c.dead){clearInterval(c.synT);this.emit('error',{type:'peer-unavailable'})}},6000);
+    return c;
+  }
+  destroy(){if(this.destroyed)return;for(const c of [...this.conns.values()])c.close();this.destroyed=true;this.open=false;clearTimeout(this.failT);setTimeout(()=>{for(const c of this.clients){try{c.end(true)}catch(_){}}},300)}
+  reconnect(){}
+}
+const Peer=window.mqtt?Relay:undefined;
 
 // ---------- treść quizu: tekst <-> karty ----------
 const DEF_T={tf:20,choice:20,text:30,open:0};
@@ -758,9 +804,8 @@ $('#openLobby').addEventListener('click',async()=>{
 });
 
 function hostPeer(tries){
-  if(!ICE_NOW){getIce().then(()=>hostPeer(tries));return}
   const code=rid(5);
-  const peer=new Peer(PREFIX+code,{config:{iceServers:ICE_NOW},debug:0});
+  const peer=new Peer(PREFIX+code);
   let opened=false;
   peer.on('open',()=>{if(!H)return peer.destroy();opened=true;H.peer=peer;H.code=code;$('#openLobby').disabled=false;$('#setupMsg').textContent='';$('#setupMsg').style.color='';renderLobby();show('lobby')});
   peer.on('error',e=>{
@@ -969,12 +1014,12 @@ function connect(){
   if(typeof Peer!=='function'){failJoin('Nie wczytała się biblioteka do połączeń. Sprawdź internet i odśwież stronę.');return}
   if(!P.joined)toast('Łączę…');
   if(!P.peer||P.peer.destroyed){
-    if(!ICE_NOW){getIce().then(connect);return}
-    const peer=new Peer({config:{iceServers:ICE_NOW},debug:0});P.peer=peer;
+    const peer=new Peer();P.peer=peer;
     peer.on('open',()=>{if(P.peer===peer){P.sig=true;dial()}});
     peer.on('error',e=>{
       if(P.peer!==peer)return;
       if(e.type==='peer-unavailable'&&!P.joined){failJoin(`Nie ma gry o kodzie ${P.code}. Sprawdź kod na ekranie.`);return}
+      if(e.type==='network'&&!P.joined){failJoin('Twoja sieć blokuje połączenie z serwerem gry. Wyłącz Wi-Fi, włącz dane komórkowe i spróbuj jeszcze raz.');return}
       if(!peer.open){try{peer.destroy()}catch(_){}P.peer=null}
       retry();
     });
