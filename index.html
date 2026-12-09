@@ -148,6 +148,7 @@ summary{cursor:pointer;font-weight:500;min-height:32px}
 <div class="sets">
 <label class="sw"><input type="checkbox" id="setRank"><span>Punkty i ranking</span></label>
 <label class="sw"><input type="checkbox" id="setIntro"><span>Zapowiedzi rodzaju pytań</span></label>
+<label class="sw"><input type="checkbox" id="setPre"><span>Start pytania po kliknięciu (czas na wyjaśnienie)</span></label>
 <label class="sw"><input type="checkbox" id="setSound"><span>Dźwięki</span></label>
 </div>
 
@@ -246,6 +247,8 @@ summary{cursor:pointer;font-weight:500;min-height:32px}
 .slide img{display:block;max-width:100%;max-height:max(200px,calc(100vh - 340px));object-fit:contain;border-radius:14px;box-shadow:0 8px 30px rgba(0,0,0,.18)}
 .slidettl{font-size:clamp(40px,7vw,96px);font-weight:800;text-align:center;line-height:1.05;text-wrap:balance}
 #hq[data-kind=slide] #hqText{text-align:center}
+#hqBody.pre{opacity:.55;filter:saturate(.6);transition:opacity .3s,filter .3s}
+#pwaitSub.preq{color:var(--ink);font-size:21px;font-weight:700;line-height:1.3}
 .cat{display:flex;flex-direction:column;gap:16px}
 .cats,.catcols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px;align-items:start}
 .ch{background:var(--k);color:#fff;border-radius:14px;padding:12px 18px;font-weight:800;font-size:clamp(22px,2.8vw,36px);text-align:center;box-shadow:inset 0 -5px 0 rgba(0,0,0,.18);overflow-wrap:anywhere}
@@ -712,7 +715,7 @@ function cleanItems(arr){
 }
 const ED={list:[],cur:null,undo:null,showErr:false,loaded:false};
 const Q=()=>ED.list.find(q=>q.id===ED.cur)||ED.list[0];
-const DEF_SET={ranking:true,intros:true,sound:true};
+const DEF_SET={ranking:true,intros:true,sound:true,preview:true};
 function cleanSet(x){const o={...DEF_SET};if(x&&typeof x==='object')for(const k in DEF_SET)if(typeof x[k]==='boolean')o[k]=x[k];return o}
 function loadQuizzes(){
   let qz=[];try{qz=JSON.parse(store.get('kq-quizzes')||'[]')}catch(_){}
@@ -918,9 +921,9 @@ $('#edMode').addEventListener('drop',async e=>{
 });
 document.querySelectorAll('[data-add]').forEach(b=>b.addEventListener('click',()=>{const items=Q().items;items.push(newItem(b.dataset.add));structural();saveSoon();renderEditor(`.card[data-i="${items.length-1}"] .qin`)}));
 $('#qTitle').addEventListener('input',()=>{Q().title=$('#qTitle').value;const o=$('#quizSel').selectedOptions[0];if(o)o.textContent=Q().title.trim()||'Bez tytułu';saveSoon()});
-function openQuiz(id){ED.cur=id;ED.undo=null;ED.showErr=false;$('#qTitle').value=Q().title;Q().settings=cleanSet(Q().settings);$('#setRank').checked=Q().settings.ranking;$('#setIntro').checked=Q().settings.intros;$('#setSound').checked=Q().settings.sound;$('#setupMsg').textContent='';fillQuizSel();setTextMode(false);renderEditor();store.set('kq-cur',ED.cur)}
+function openQuiz(id){ED.cur=id;ED.undo=null;ED.showErr=false;$('#qTitle').value=Q().title;Q().settings=cleanSet(Q().settings);$('#setRank').checked=Q().settings.ranking;$('#setIntro').checked=Q().settings.intros;$('#setSound').checked=Q().settings.sound;$('#setPre').checked=Q().settings.preview;$('#setupMsg').textContent='';fillQuizSel();setTextMode(false);renderEditor();store.set('kq-cur',ED.cur)}
 $('#quizSel').addEventListener('change',()=>openQuiz($('#quizSel').value));
-[['#setRank','ranking'],['#setIntro','intros'],['#setSound','sound']].forEach(([id,k])=>$(id).addEventListener('change',()=>{Q().settings=cleanSet(Q().settings);Q().settings[k]=$(id).checked;saveSoon()}));
+[['#setRank','ranking'],['#setIntro','intros'],['#setPre','preview'],['#setSound','sound']].forEach(([id,k])=>$(id).addEventListener('change',()=>{Q().settings=cleanSet(Q().settings);Q().settings[k]=$(id).checked;saveSoon()}));
 $('#newQuiz').addEventListener('click',()=>{const q={id:rid(8),title:'',items:[]};ED.list.push(q);saveSoon();openQuiz(q.id);$('#qTitle').focus()});
 $('#delQuiz').addEventListener('click',()=>{const q=Q();if(!confirm(`Usunąć quiz „${q.title.trim()||'Bez tytułu'}”? Tego nie da się cofnąć.`))return;ED.list=ED.list.filter(x=>x!==q);if(!ED.list.length)ED.list.push({id:rid(8),title:'',items:[]});saveSoon();openQuiz(ED.list[0].id)});
 function setTextMode(on){$('#txtMode').hidden=!on;$('#edMode').hidden=on;$('#txtBtn').disabled=on;if(on){$('#qText').value=toText(Q().items);$('#parseMsg').replaceChildren();$('#qText').focus()}}
@@ -1030,6 +1033,7 @@ function syncPlayer(p){
   const c=p.conn;
   if(H.phase==='lobby')return send(c,{t:'wait',k:'lobby'});
   if(H.phase==='slide')return send(c,{t:'slide',title:cur().text});
+  if(H.phase==='pre')return send(c,preMsg());
   if(H.phase==='review')return send(c,{t:'wait',k:'review'});
   if(H.phase==='rowrev')return send(c,p.last&&p.last.i===H.qi&&p.last.r===H.step?p.last:{t:'wait',k:'next'});
   if(H.phase==='intro')return send(c,{t:'intro',kind:H.introKind});
@@ -1199,10 +1203,22 @@ function runItem(i){
     for(const p of H.players.values())send(p.conn,{t:'slide',title:q.text});
     navBtns();show('hq');return;
   }
+  if(H.set.preview){
+    H.phase='pre';$('#hqBtn').textContent='Start ▶';
+    $('#hqSec').textContent=q.time?q.time:'';$('#hqCount').textContent='Wyjaśnij pytanie. Odliczanie ruszy po kliknięciu Start.';
+    $('#hqBody').classList.add('pre');
+    for(const p of H.players.values())send(p.conn,preMsg());
+    navBtns();show('hq');return;
+  }
+  goLive();
+}
+const preMsg=()=>({t:'pre',i:H.qi,n:H.qs.length,text:cur().text,img:!!cur().img});
+function goLive(){
+  const q=cur();$('#hqBody').classList.remove('pre');
   H.phase='q';H.qStart=performance.now();H.qEnd=q.time?H.qStart+q.time*1000:Infinity;
   $('#hqBtn').textContent=q.kind==='open'?'Zakończ zbieranie':'Pokaż odpowiedź';
   for(const p of H.players.values())send(p.conn,qPayload());
-  updateCount();tick();if(q.time)H.timer=setInterval(tick,100);
+  clearInterval(H.timer);updateCount();tick();if(q.time)H.timer=setInterval(tick,100);
   navBtns();show('hq');
 }
 function review(i){
@@ -1333,7 +1349,7 @@ function finish(){
 }
 function blurBtn(){const a=document.activeElement;if(a&&a.blur)a.blur()}
 $('#startBtn').addEventListener('click',()=>{blurBtn();startItem(0)});
-$('#hqBtn').addEventListener('click',()=>{blurBtn();if(H.phase==='rowrev'){if(H.step<cur().rows.length-1){H.step++;startRow()}else stepSummary();return}if(H.phase==='q')reveal();else if(H.phase==='slide'||H.phase==='review'||(H.phase==='reveal'&&(cur().kind==='open'||!H.set.ranking)))next();else if(H.phase==='reveal')showBoard()});
+$('#hqBtn').addEventListener('click',()=>{blurBtn();if(H.phase==='pre'){goLive();return}if(H.phase==='rowrev'){if(H.step<cur().rows.length-1){H.step++;startRow()}else stepSummary();return}if(H.phase==='q')reveal();else if(H.phase==='slide'||H.phase==='review'||(H.phase==='reveal'&&(cur().kind==='open'||!H.set.ranking)))next();else if(H.phase==='reveal')showBoard()});
 ['#backBtn','#boardBack','#finBack'].forEach(id=>$(id).addEventListener('click',()=>{blurBtn();back()}));
 $('#redoBtn').addEventListener('click',()=>{blurBtn();redo()});
 $('#nextBtn').addEventListener('click',()=>{blurBtn();next()});
@@ -1410,7 +1426,7 @@ function retry(){
   P.rt=setTimeout(connect,Math.min(800*P.tries,4000));
 }
 function failJoin(m){clearTimeout(P.rt);toast('');P.joined=false;$('#nickBtn').disabled=false;$('#pjoinMsg').textContent=m;try{P.peer&&P.peer.destroy()}catch(_){}P.peer=null;P.conn=null;show('pjoin')}
-function showWait(t,s,retryBtn){$('#pwaitTitle').textContent=t;$('#pwaitSub').textContent=s||'';$('#pRetry').hidden=!retryBtn;show('pwait')}
+function showWait(t,s,retryBtn){$('#pwaitSub').classList.remove('preq');$('#pwaitTitle').textContent=t;$('#pwaitSub').textContent=s||'';$('#pRetry').hidden=!retryBtn;show('pwait')}
 $('#pRetry').addEventListener('click',()=>{P.tries=0;$('#pRetry').hidden=true;connect()});
 function stopPTimer(){clearInterval(P.timer)}
 const sentMsg=()=>P.kind==='open'?'Zobaczysz ją na ekranie.':'Czekaj na wynik.';
@@ -1420,6 +1436,7 @@ function playerMsg(d){
   switch(d.t){
     case 'welcome':P.joined=true;P.nick=String(d.nick);$('#nickBtn').disabled=false;$('#pjoinMsg').textContent='';showWait('Jesteś w grze!',`Grasz jako ${P.nick}. Patrz na ekran.`);break;
     case 'wait':stopPTimer();if(d.k==='lobby')showWait('Jesteś w grze!',`Grasz jako ${P.nick}. Czekamy na start.`);else if(d.k==='review')showWait('Powtórka','Prowadzący wrócił do wcześniejszego pytania. Patrz na ekran.');else showWait('Za chwilę dalej','Patrz na ekran.');break;
+    case 'pre':stopPTimer();P.answered=false;showWait('Za chwilę pytanie',String(d.text||'')+(d.img?' (zdjęcie jest na ekranie)':''));$('#pwaitSub').classList.add('preq');break;
     case 'slide':stopPTimer();showWait(String(d.title||'')||'Patrz na ekran',d.title?'Patrz na ekran.':'');break;
     case 'q':playerQ(d);break;
     case 'sent':stopPTimer();P.answered=true;showWait('Odpowiedź wysłana',sentMsg());break;
